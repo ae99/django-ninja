@@ -16,7 +16,12 @@ from typing import (
 
 import pydantic
 from asgiref.sync import async_to_sync, sync_to_async
-from django.http import HttpRequest, HttpResponse, HttpResponseNotAllowed
+from django.http import (
+    HttpRequest,
+    HttpResponse,
+    HttpResponseNotAllowed,
+    StreamingHttpResponse,
+)
 from django.http.response import HttpResponseBase
 
 from ninja.compatibility.files import FIX_MIDDLEWARE_PATH, need_to_fix_request_files
@@ -67,6 +72,9 @@ class Operation:
         self.path: str = path
         self.methods: List[str] = methods
         self.view_func: Callable = view_func
+        self.is_sse = inspect.isgeneratorfunction(view_func) or inspect.isasyncgenfunction(
+            view_func
+        )
         self.api: NinjaAPI = cast("NinjaAPI", None)
         self.csrf_exempt: bool = getattr(view_func, "csrf_exempt", False)
         if url_name is not None:
@@ -266,6 +274,11 @@ class Operation:
 
         temporal_response.status_code = status
 
+        if self.is_sse:
+            return self._sse_response(
+                request, result, temporal_response, response_model, status
+            )
+
         if response_model is NOT_SET:
             return self.api.create_response(
                 request, result, temporal_response=temporal_response
@@ -275,6 +288,18 @@ class Operation:
             # Empty response.
             return temporal_response
 
+        result = self._serialize_response(request, result, response_model, status)
+        return self.api.create_response(
+            request, result, temporal_response=temporal_response
+        )
+
+    def _serialize_response(
+        self,
+        request: HttpRequest,
+        result: Any,
+        response_model: Type[Schema],
+        status: int,
+    ) -> Any:
         resp_object = ResponseObject(result)
         # ^ we need object because getter_dict seems work only with model_validate
         validated_object = response_model.model_validate(
@@ -288,16 +313,103 @@ class Operation:
                 context={"request": request, "response_status": status}
             )
 
-        result = validated_object.model_dump(
+        return validated_object.model_dump(
             by_alias=self.by_alias,
             exclude_unset=self.exclude_unset,
             exclude_defaults=self.exclude_defaults,
             exclude_none=self.exclude_none,
             **model_dump_kwargs,
         )["response"]
-        return self.api.create_response(
-            request, result, temporal_response=temporal_response
+
+    def _sse_response(
+        self,
+        request: HttpRequest,
+        result: Any,
+        temporal_response: HttpResponse,
+        response_model: Any,
+        status: int,
+    ) -> HttpResponseBase:
+        if response_model is None:
+            return temporal_response
+
+        if hasattr(result, "__aiter__"):
+            streaming_content = self._sse_stream_async(
+                request, result, response_model, status
+            )
+        else:
+            streaming_content = self._sse_stream(
+                request, result, response_model, status
+            )
+
+        response = StreamingHttpResponse(
+            streaming_content,
+            status=status,
+            content_type=self._sse_content_type(),
         )
+
+        for key, value in temporal_response.items():
+            if key.lower() in {"content-type", "content-length"}:
+                continue
+            else:
+                response[key] = value
+        response.cookies = temporal_response.cookies
+
+        if "Cache-Control" not in response:
+            response["Cache-Control"] = "no-cache"
+        if "X-Accel-Buffering" not in response:
+            response["X-Accel-Buffering"] = "no"
+
+        return response
+
+    def _sse_content_type(self) -> str:
+        charset = self.api.renderer.charset or "utf-8"
+        return f"text/event-stream; charset={charset}"
+
+    def _sse_stream(
+        self,
+        request: HttpRequest,
+        iterator: Iterable[Any],
+        response_model: Any,
+        status: int,
+    ) -> Iterable[bytes]:
+        for item in iterator:
+            yield self._sse_encode(
+                self._sse_render_item(request, item, response_model, status)
+            )
+
+    async def _sse_stream_async(
+        self,
+        request: HttpRequest,
+        iterator: Any,
+        response_model: Any,
+        status: int,
+    ) -> Any:
+        async for item in iterator:
+            yield self._sse_encode(
+                self._sse_render_item(request, item, response_model, status)
+            )
+
+    def _sse_render_item(
+        self,
+        request: HttpRequest,
+        item: Any,
+        response_model: Any,
+        status: int,
+    ) -> Any:
+        if response_model is NOT_SET:
+            data = item
+        else:
+            data = self._serialize_response(request, item, response_model, status)
+        return self.api.renderer.render(request, data, response_status=status)
+
+    def _sse_encode(self, data: Any) -> bytes:
+        if isinstance(data, bytes):
+            text = data.decode(self.api.renderer.charset or "utf-8")
+        else:
+            text = str(data)
+        lines = text.splitlines() or [""]
+        payload = "".join(f"data: {line}\n" for line in lines) + "\n"
+        return payload.encode(self.api.renderer.charset or "utf-8")
 
     def _get_values(
         self, request: HttpRequest, path_params: Any, temporal_response: HttpResponse
@@ -350,7 +462,9 @@ class AsyncOperation(Operation):
         try:
             temporal_response = self.api.create_temporal_response(request)
             values = self._get_values(request, kw, temporal_response)
-            result = await self.view_func(request, **values)
+            result = self.view_func(request, **values)
+            if inspect.isawaitable(result):
+                result = await result
             return self._result_to_response(request, result, temporal_response)
         except Exception as e:
             return self.api.on_exception(request, e)

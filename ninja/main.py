@@ -59,6 +59,7 @@ class NinjaAPI:
         title: str = "NinjaAPI",
         version: str = "1.0.0",
         description: str = "",
+        openapi_version: str = "3.1.0",
         openapi_url: Optional[str] = "/openapi.json",
         docs: DocsBase = Swagger(),
         docs_url: Optional[str] = "/docs",
@@ -77,6 +78,7 @@ class NinjaAPI:
             title: A title for the api.
             description: A description for the api.
             version: The API version.
+            openapi_version: OpenAPI schema version to emit.
             urls_namespace: The Django URL namespace for the API. If not provided, the namespace will be ``"api-" + self.version``.
             openapi_url: The relative URL to serve the openAPI spec.
             openapi_extra: Additional attributes for the openAPI spec.
@@ -89,6 +91,7 @@ class NinjaAPI:
         self.title = title
         self.version = version
         self.description = description
+        self.openapi_version = openapi_version
         self.openapi_url = openapi_url
         self.docs = docs
         self.docs_url = docs_url

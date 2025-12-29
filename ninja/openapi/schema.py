@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from ninja import NinjaAPI  # pragma: no cover
 
 REF_TEMPLATE: str = "#/components/schemas/{model}"
+SSE_CONTENT_TYPE = "text/event-stream"
 
 BODY_CONTENT_TYPES: Dict[str, str] = {
     "body": "application/json",
@@ -42,7 +43,7 @@ class OpenAPISchema(dict):
         self.all_operation_ids: Set = set()
         extra_info = api.openapi_extra.get("info", {})
         super().__init__([
-            ("openapi", "3.1.0"),
+            ("openapi", api.openapi_version),
             (
                 "info",
                 {
@@ -108,6 +109,37 @@ class OpenAPISchema(dict):
                 main_dict[key].extend(update_dict[key])
             else:
                 main_dict[key] = update_dict[key]
+
+    def _openapi_version_tuple(self) -> Tuple[int, int, int]:
+        parts = self.api.openapi_version.split(".")
+        numbers: List[int] = []
+        for part in parts:
+            match = re.match(r"(\d+)", part)
+            numbers.append(int(match.group(1)) if match else 0)
+        while len(numbers) < 3:
+            numbers.append(0)
+        return tuple(numbers[:3])  # type: ignore[return-value]
+
+    def _supports_item_schema(self) -> bool:
+        return self._openapi_version_tuple() >= (3, 2, 0)
+
+    def _sse_item_schema(self, payload_schema: DictStrAny) -> DictStrAny:
+        data_schema: DictStrAny = {"type": "string"}
+        if payload_schema:
+            data_schema.update({
+                "contentMediaType": "application/json",
+                "contentSchema": payload_schema,
+            })
+        return {
+            "type": "object",
+            "required": ["data"],
+            "properties": {
+                "event": {"type": "string"},
+                "id": {"type": "string"},
+                "retry": {"type": "integer", "minimum": 0},
+                "data": data_schema,
+            },
+        }
 
     def operation_details(self, operation: Operation) -> DictStrAny:
         op_id = operation.operation_id or self.api.get_openapi_operation_id(operation)
@@ -302,9 +334,17 @@ class OpenAPISchema(dict):
                 schema = self._create_schema_from_model(
                     model, by_alias=operation.by_alias, mode="serialization"
                 )[0]
-                details[status]["content"] = {
-                    self.api.renderer.media_type: {"schema": schema}
-                }
+                if operation.is_sse and status == 200:
+                    item_schema = self._sse_item_schema(schema)
+                    if self._supports_item_schema():
+                        media = {"itemSchema": item_schema}
+                    else:
+                        media = {"schema": {"type": "array", "items": item_schema}}
+                    details[status]["content"] = {SSE_CONTENT_TYPE: media}
+                else:
+                    details[status]["content"] = {
+                        self.api.renderer.media_type: {"schema": schema}
+                    }
             result.update(details)
 
         return result
