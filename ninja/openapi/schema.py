@@ -42,21 +42,23 @@ class OpenAPISchema(dict):
         self.securitySchemes: DictStrAny = {}
         self.all_operation_ids: Set = set()
         extra_info = api.openapi_extra.get("info", {})
-        super().__init__([
-            ("openapi", api.openapi_version),
-            (
-                "info",
-                {
-                    "title": api.title,
-                    "version": api.version,
-                    "description": api.description,
-                    **extra_info,
-                },
-            ),
-            ("paths", self.get_paths()),
-            ("components", self.get_components()),
-            ("servers", api.servers),
-        ])
+        super().__init__(
+            [
+                ("openapi", api.openapi_version),
+                (
+                    "info",
+                    {
+                        "title": api.title,
+                        "version": api.version,
+                        "description": api.description,
+                        **extra_info,
+                    },
+                ),
+                ("paths", self.get_paths()),
+                ("components", self.get_components()),
+                ("servers", api.servers),
+            ]
+        )
         for k, v in api.openapi_extra.items():
             if k not in self:
                 self[k] = v
@@ -110,26 +112,22 @@ class OpenAPISchema(dict):
             else:
                 main_dict[key] = update_dict[key]
 
-    def _openapi_version_tuple(self) -> Tuple[int, int, int]:
-        parts = self.api.openapi_version.split(".")
-        numbers: List[int] = []
-        for part in parts:
-            match = re.match(r"(\d+)", part)
-            numbers.append(int(match.group(1)) if match else 0)
-        while len(numbers) < 3:
-            numbers.append(0)
-        return tuple(numbers[:3])  # type: ignore[return-value]
-
     def _supports_item_schema(self) -> bool:
-        return self._openapi_version_tuple() >= (3, 2, 0)
+        try:
+            major, minor, patch = [int(x) for x in self.api.openapi_version.split(".")]
+            return (major, minor, patch) >= (3, 2, 0)
+        except:
+            return False
 
     def _sse_item_schema(self, payload_schema: DictStrAny) -> DictStrAny:
         data_schema: DictStrAny = {"type": "string"}
         if payload_schema:
-            data_schema.update({
-                "contentMediaType": "application/json",
-                "contentSchema": payload_schema,
-            })
+            data_schema.update(
+                {
+                    "contentMediaType": "application/json",
+                    "contentSchema": payload_schema,
+                }
+            )
         return {
             "type": "object",
             "required": ["data"],
@@ -283,10 +281,12 @@ class OpenAPISchema(dict):
         content_type = BODY_CONTENT_TYPES["file"]
 
         # get the various schemas
-        result = merge_schemas([
-            self._create_schema_from_model(model, remove_level=False)[0]
-            for model in models
-        ])
+        result = merge_schemas(
+            [
+                self._create_schema_from_model(model, remove_level=False)[0]
+                for model in models
+            ]
+        )
         result["title"] = "MultiPartBodyParams"
 
         return result, content_type

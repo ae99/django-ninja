@@ -33,6 +33,7 @@ from ninja.errors import (
     ValidationErrorContext,
 )
 from ninja.params.models import TModels
+from ninja.renderers import SSERenderer
 from ninja.schema import Schema, pydantic_version
 from ninja.signature import ViewSignature, is_async
 from ninja.throttling import BaseThrottle
@@ -72,9 +73,9 @@ class Operation:
         self.path: str = path
         self.methods: List[str] = methods
         self.view_func: Callable = view_func
-        self.is_sse = inspect.isgeneratorfunction(view_func) or inspect.isasyncgenfunction(
+        self.is_sse = inspect.isgeneratorfunction(
             view_func
-        )
+        ) or inspect.isasyncgenfunction(view_func)
         self.api: NinjaAPI = cast("NinjaAPI", None)
         self.csrf_exempt: bool = getattr(view_func, "csrf_exempt", False)
         if url_name is not None:
@@ -329,22 +330,23 @@ class Operation:
         response_model: Any,
         status: int,
     ) -> HttpResponseBase:
-        if response_model is None:
+        if response_model is None or response_model is NOT_SET:
             return temporal_response
 
+        sse_renderer = SSERenderer(self.api.renderer)
         if hasattr(result, "__aiter__"):
             streaming_content = self._sse_stream_async(
-                request, result, response_model, status
+                request, result, response_model, status, sse_renderer
             )
         else:
             streaming_content = self._sse_stream(
-                request, result, response_model, status
+                request, result, response_model, status, sse_renderer
             )
 
         response = StreamingHttpResponse(
             streaming_content,
             status=status,
-            content_type=self._sse_content_type(),
+            content_type=f"{sse_renderer.media_type}; charset={sse_renderer.charset}",
         )
 
         for key, value in temporal_response.items():
@@ -361,21 +363,17 @@ class Operation:
 
         return response
 
-    def _sse_content_type(self) -> str:
-        charset = self.api.renderer.charset or "utf-8"
-        return f"text/event-stream; charset={charset}"
-
     def _sse_stream(
         self,
         request: HttpRequest,
         iterator: Iterable[Any],
         response_model: Any,
         status: int,
+        sse_renderer: SSERenderer,
     ) -> Iterable[bytes]:
         for item in iterator:
-            yield self._sse_encode(
-                self._sse_render_item(request, item, response_model, status)
-            )
+            data = self._serialize_response(request, item, response_model, status)
+            yield sse_renderer.render(request, data, response_status=status)
 
     async def _sse_stream_async(
         self,
@@ -383,33 +381,11 @@ class Operation:
         iterator: Any,
         response_model: Any,
         status: int,
+        sse_renderer: SSERenderer,
     ) -> Any:
         async for item in iterator:
-            yield self._sse_encode(
-                self._sse_render_item(request, item, response_model, status)
-            )
-
-    def _sse_render_item(
-        self,
-        request: HttpRequest,
-        item: Any,
-        response_model: Any,
-        status: int,
-    ) -> Any:
-        if response_model is NOT_SET:
-            data = item
-        else:
             data = self._serialize_response(request, item, response_model, status)
-        return self.api.renderer.render(request, data, response_status=status)
-
-    def _sse_encode(self, data: Any) -> bytes:
-        if isinstance(data, bytes):
-            text = data.decode(self.api.renderer.charset or "utf-8")
-        else:
-            text = str(data)
-        lines = text.splitlines() or [""]
-        payload = "".join(f"data: {line}\n" for line in lines) + "\n"
-        return payload.encode(self.api.renderer.charset or "utf-8")
+            yield sse_renderer.render(request, data, response_status=status)
 
     def _get_values(
         self, request: HttpRequest, path_params: Any, temporal_response: HttpResponse

@@ -5,7 +5,7 @@ from django.http import HttpRequest
 
 from ninja.responses import NinjaJSONEncoder
 
-__all__ = ["BaseRenderer", "JSONRenderer"]
+__all__ = ["BaseRenderer", "JSONRenderer", "SSERenderer"]
 
 
 class BaseRenderer:
@@ -23,3 +23,25 @@ class JSONRenderer(BaseRenderer):
 
     def render(self, request: HttpRequest, data: Any, *, response_status: int) -> Any:
         return json.dumps(data, cls=self.encoder_class, **self.json_dumps_params)
+
+
+def _encode_sse_data(payload: Any, charset: str) -> bytes:
+    if isinstance(payload, bytes):
+        text = payload.decode(charset)
+    else:
+        text = str(payload)
+    lines = text.splitlines() or [""]
+    framed = "".join(f"data: {line}\n" for line in lines) + "\n"
+    return framed.encode(charset)
+
+
+class SSERenderer:
+    media_type = "text/event-stream"
+
+    def __init__(self, renderer: BaseRenderer) -> None:
+        self.renderer = renderer
+        self.charset = renderer.charset or "utf-8"
+
+    def render(self, request: HttpRequest, data: Any, *, response_status: int) -> bytes:
+        payload = self.renderer.render(request, data, response_status=response_status)
+        return _encode_sse_data(payload, self.charset)
