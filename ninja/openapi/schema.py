@@ -124,7 +124,7 @@ class OpenAPISchema(dict):
         if payload_schema:
             data_schema.update(
                 {
-                    "contentMediaType": "application/json",
+                    "contentMediaType": self.api.renderer.media_type,
                     "contentSchema": payload_schema,
                 }
             )
